@@ -2,7 +2,7 @@
 
 Reviewed `driftline_model_v1/` against the 3 Nov 2026 pull. Full evidence is in `FINDINGS.md`; the client questions are in `driftline_model_v1/questions.md`.
 
-**Run it:** put each monthly pull in `driftline_model_v1/data/YYYY-MM-DD/` (the pull date, holding `shopify/` and `rechargeapps/`) and keep earlier pulls, then `cd driftline_model_v1 && python3 run.py`. Tests: `python3 -m pytest -q tests` (20 pass).
+**Run it:** put each monthly pull in `driftline_model_v1/data/YYYY-MM-DD/` (the pull date, holding `shopify/` and `rechargeapps/`) and keep earlier pulls, then `cd driftline_model_v1 && python3 run.py`. Tests: `python3 -m pytest -q tests` (21 pass).
 
 ## What is wrong, most serious first
 
@@ -16,7 +16,7 @@ Reviewed `driftline_model_v1/` against the 3 Nov 2026 pull. Full evidence is in 
 
 **5. The box fill-in mixes the same two clocks as #3. Left.** 142 subscription lines have no box; comparing in UTC fills 138 and changes none already filled. *Effect:* 138 older customers lack a first box; 2 are in the Explorer comparison window.
 
-**6. The ended-subscription label picks the wrong subscription. Left.** 568 of 635 EXPIRED subscriptions have no `cancelled_at`, so they sort behind any older cancellation: 9 customers show `voluntary` or `involuntary` instead of `term_ended`. *Effect:* labels only.
+**6. The ended-subscription label picked the wrong subscription. Fixed, with a proxy.** 568 of 635 EXPIRED subscriptions have no `cancelled_at`, so they sorted behind any older cancellation: 9 customers showed `voluntary` instead of `term_ended`. *Effect:* labels only. *Fix:* status uses the newest-created subscription as a proxy for the last-ended one, and exactly those 9 move. Test `test_status_reflects_the_latest_subscription` failed before the fix (9).
 
 **7. The mart CSVs differ from run to run. Left.** Three builds of the same code and data: 5 of 9 files differ, by at most 2.9e-11 (float summation order). *Effect:* a diff meant to check "did last month move?" shows false changes.
 
@@ -38,7 +38,7 @@ Reviewed `driftline_model_v1/` against the 3 Nov 2026 pull. Full evidence is in 
 ## What I left and why
 
 - **Bug 4, bridge redesign.** Computing each timing line from its own source and outer-joining payments changes the table Daniel checks monthly, so I'd agree the layout with him first. Today's data has no gap.
-- **Bug 5, labels.** 9 customers, and no number uses `status`. Needs an end date for expired plans, such as their last box.
+- **Bug 5, a better end date.** A better proxy than newest-created would be the created date plus the plan length (`expire_after_specific_number_of_charges`), with `cancelled_at` for cancelled ones, which handles overlapping subscriptions. Exact would need the subscription id on charges, which these exports don't have. Left for next time.
 - **Bug 7, float noise.** Values agree to 3e-11. Casting sums to DECIMAL is best done together with a month-on-month comparison check, not piecemeal.
 - **Bug 8, box fill-in in UTC.** A one-line fix like #3, but it changes the first box of 138 customers; only 2 are in the Explorer window, so the answer holds. Next in line.
 - **Not reviewed in depth:** the gift spread, the allocation of refund tax to lines, and the trailing-12 base including 8 never-subscribed customers (in the questions).
