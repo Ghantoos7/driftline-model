@@ -76,6 +76,25 @@ def test_test_accounts_excluded(con):
     assert one(con, "select count(*) from fct_revenue_recognised where customer_key like '%@driftline.example'") == 0
 
 
+def test_test_orders_on_real_emails_are_caught_across_the_utc_date_line(con):
+    """Recharge writes UTC with no offset; Shopify writes shop time with its offset. Test
+    subscription 147726263 was created 2024-12-30 01:31 UTC for order #2468, placed
+    2024-12-29 20:36 -0500 (01:36 UTC), so the test window must be compared in UTC. Every
+    real-email "Test Order" subscription must have its own order (placed within an hour of it,
+    in UTC) flagged, and none may be revenue. Some emails carry several test subscriptions, so
+    each subscription is checked against its own order, not just any flagged order on the email."""
+    missed = one(con, """select count(*) from dim_subscription s
+        where s.cancellation_reason = 'Test Order' and s.email not like '%@driftline.example'
+          and not exists (select 1 from fct_order_line o where o.email = s.email and o.is_test
+            and timezone('UTC', strptime(o.created_at_raw, '%Y-%m-%d %H:%M:%S %z'))
+                between s.created_at - interval 1 hour and s.created_at + interval 1 hour)""")
+    assert missed == 0
+    leaked = "('#2468', '#9171', '#9953', '#17030', '#18544')"  # evening orders missed by local dates
+    assert one(con, f"select count(distinct order_name) from fct_order_line where is_test and order_name in {leaked}") == 5
+    assert one(con, f"""select count(*) from fct_revenue_recognised
+        where order_id in (select order_id from fct_order_line where order_name in {leaked})""") == 0
+
+
 def test_gift_cards_not_revenue(con):
     assert one(con, "select count(*) from fct_revenue_recognised where line_type = 'gift_card'") == 0
 

@@ -32,6 +32,7 @@ from stg_recharge_subscriptions s;
 -- Grain: one row per Shopify order line. Every revenue number in the marts sums this table.
 create or replace table fct_order_line as
 with test_windows as (   -- test subscriptions placed on real customer emails
+  -- Recharge timestamps are UTC (the export carries no offset), so the window is in UTC days.
   select email, created_at::date as d0, coalesce(cancelled_at, created_at)::date as d1
   from dim_subscription where is_test
 ),
@@ -86,8 +87,11 @@ select a.* exclude (order_line_base),
        then round(refunded_amount * (subtotal + shipping) / total
                   * line_gross_after_line_disc / order_line_base, 4) else 0 end as line_refund_ex_tax,
   (a.email like '%@driftline.example'
+   -- Shopify's created_at is shop time with its offset: convert it to UTC before comparing, or an
+   -- evening order lands on the day before its test subscription and slips into revenue.
    or exists (select 1 from test_windows t where t.email = a.email
-              and left(a.created_at_raw,10)::date between t.d0 and t.d1)) as is_test
+              and timezone('UTC', strptime(a.created_at_raw, '%Y-%m-%d %H:%M:%S %z'))::date
+                  between t.d0 and t.d1)) as is_test
 from alloc a;
 
 -- Grain: one row per order line x recognition month. Maya's revenue basis:
