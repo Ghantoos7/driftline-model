@@ -95,6 +95,21 @@ def test_test_orders_on_real_emails_are_caught_across_the_utc_date_line(con):
         where order_id in (select order_id from fct_order_line where order_name in {leaked})""") == 0
 
 
+def test_status_reflects_the_latest_subscription(con):
+    """A customer's status says how their latest subscription ended. Expired plans have no
+    cancelled_at, so they must not lose to an older cancellation: ao*** cancelled a Monthly plan
+    in 2024, then completed a 12-Month plan (431084545), which must read term_ended."""
+    wrong = one(con, """
+        with latest as (select email, end_type from dim_subscription
+                        where not is_gift and not is_test and status <> 'ACTIVE'
+                        qualify row_number() over (partition by email order by created_at desc) = 1)
+        select count(*) from mart_customer_cohort c join latest l on l.email = c.customer_key
+        where not c.has_active_sub and c.status <> l.end_type""")
+    assert wrong == 0
+    assert one(con, """select status from mart_customer_cohort where customer_key =
+        (select email from dim_subscription where subscription_id = '431084545')""") == "term_ended"
+
+
 def test_gift_cards_not_revenue(con):
     assert one(con, "select count(*) from fct_revenue_recognised where line_type = 'gift_card'") == 0
 

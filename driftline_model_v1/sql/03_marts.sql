@@ -19,10 +19,12 @@ active as (
   select email as customer_key, true as has_active_sub
   from dim_subscription where status = 'ACTIVE' and not is_gift and not is_test group by 1
 ),
-last_end as (  -- why the most recently ended subscription ended
+last_end as (  -- why the customer's latest subscription ended
+  -- Newest-created is a proxy for last-ended: expired plans have no cancelled_at, so sorting on it
+  -- let any older cancellation win. Exact end dates would need the subscription id on charges.
   select email as customer_key, end_type as last_end_type
   from dim_subscription where not is_gift and not is_test and status <> 'ACTIVE'
-  qualify row_number() over (partition by email order by cancelled_at desc nulls last) = 1
+  qualify row_number() over (partition by email order by created_at desc, cancelled_at desc nulls last) = 1
 )
 select f.customer_key, f.currency, f.cohort_month, f.plan as first_plan, f.box as first_box,
   l.last_box_month, l.latest_box, l.boxes_tried, coalesce(a.has_active_sub, false) as has_active_sub,
