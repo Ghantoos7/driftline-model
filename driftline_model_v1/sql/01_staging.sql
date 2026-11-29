@@ -1,19 +1,47 @@
 -- STAGING: one view/table per source, typed, deduplicated, nothing else.
 -- {data} is replaced by run.py with the raw data folder.
+--
+-- Each monthly pull sits in its own folder named by the date it was pulled:
+--   data/YYYY-MM-DD/shopify/...  and  data/YYYY-MM-DD/rechargeapps/...
+-- Every pull re-exports old rows with their current state, Shopify reuses the same file names
+-- each month, and the Shopify exports carry no "updated at" column. So the pull date, taken
+-- from the folder, is what tells an older copy of a row from a newer one: the latest pull wins.
+-- A file outside a dated folder stops the build rather than being ordered by guesswork.
+create or replace macro pull_date(f) as
+  case when regexp_matches(f, '\d{4}-\d{2}-\d{2}\W(shopify|rechargeapps)\W')
+       then regexp_extract(f, '(\d{4}-\d{2}-\d{2})\W(shopify|rechargeapps)\W', 1)
+       else error('Export is not in a data/YYYY-MM-DD/ folder: ' || f) end;
 
--- Shopify orders: export split into N files that OVERLAP (same order in two files).
--- Keep each order Id from exactly one file (the lowest-numbered file it appears in),
--- keep row order inside the file so header fields can be carried down to the line rows.
+-- Shopify orders: each pull's export is split into N files that OVERLAP (same order in two
+-- files), and a later pull re-exports an order with its new status, refund or cancellation.
+-- Keep each order from the LATEST pull. Inside one pull the overlapping copies must be
+-- identical (checked below), so any of its files will do. Row order inside a file is kept so
+-- header fields can be carried down to the line rows.
+create or replace temp table raw_shopify_order_rows as
+select *, filename as src_file, pull_date(filename) as pull_date, row_number() over () as src_row
+from read_csv('{data}/*/shopify/orders_export_*.csv', union_by_name=true, filename=true,
+              all_varchar=true, header=true);
+
+-- Two different copies of one order inside one pull: there is no way to tell which is right,
+-- so stop the build and ask for that pull to be exported again.
+select error('Orders differ between files of the same pull (re-export that pull): '
+             || string_agg(pull_date || ' ' || "Name", ', ' order by pull_date, "Name"))
+from (
+  select pull_date, "Name" from (
+    select pull_date, "Name", src_file,
+      md5(string_agg(list_value(*COLUMNS(* exclude (filename, src_file, pull_date, src_row)))::varchar,
+                     '~' order by src_row)) as content
+    from raw_shopify_order_rows group by all
+  ) group by all having count(distinct content) > 1
+)
+having count(*) > 0;
+
 create or replace table stg_shopify_order_lines as
-with raw as (
-  select *, filename as src_file
-  from read_csv('{data}/shopify/orders_export_*.csv', union_by_name=true, filename=true,
-                all_varchar=true, header=true)
-),
-numbered as (select *, row_number() over () as src_row from raw),
+with numbered as (select * from raw_shopify_order_rows),
 -- Line rows after the first carry only Name (order number) + line fields; Id is on the first row.
 pick as (
-  select "Name" as order_name, min(src_file) as keep_file from numbered group by 1
+  select "Name" as order_name, src_file as keep_file from numbered
+  qualify row_number() over (partition by "Name" order by pull_date desc, src_file) = 1
 ),
 kept as (
   select n.* from numbered n join pick p on n."Name" = p.order_name and n.src_file = p.keep_file
@@ -38,7 +66,8 @@ hdr as (  -- header fields only appear on the first line of each order
     any_value(Tags) as tags,
     any_value(Notes) as notes,
     any_value("Cancelled at") as cancelled_at_raw,
-    any_value(src_file) as src_file
+    any_value(src_file) as src_file,
+    any_value(pull_date) as pull_date
   from kept where "Financial Status" is not null group by 1
 )
 select
@@ -56,48 +85,61 @@ select
   k."Lineitem quantity"::int as quantity,
   k."Lineitem price"::decimal(12,2) as unit_price,
   coalesce(k."Lineitem discount"::decimal(12,2), 0) as line_discount,
-  h.src_file
+  h.src_file, h.pull_date
 from kept k join hdr h on k."Name" = h.order_name;
 
--- Shopify transactions: the export can be split into files that OVERLAP (as the orders export is).
--- The export has no transaction id, so a transaction is identified by order + kind + status +
--- amount + currency + timestamp (unique in the 3 Nov pull). Keep one row each, latest file first.
+-- Shopify transactions: the export can be split into files that OVERLAP (as the orders export is),
+-- and every pull re-exports past transactions. The export has no transaction id, so a transaction
+-- is identified by order + kind + status + amount + currency + timestamp (unique in the 3 Nov
+-- pull). Keep one row each, from the latest pull.
 create or replace table stg_shopify_transactions as
 select "Order" as order_id, "Name" as order_name, Kind as kind, Gateway as gateway,
   "Created At" as created_at_raw, left("Created At", 7) as month_local,
   Status as status, Amount::decimal(12,2) as amount, Currency as currency
-from read_csv('{data}/shopify/transactions_export_*.csv', union_by_name=true, all_varchar=true,
-              filename=true)
+from (select *, pull_date(filename) as pull_date
+      from read_csv('{data}/*/shopify/transactions_export_*.csv', union_by_name=true,
+                    all_varchar=true, filename=true))
 qualify row_number() over (
-  partition by "Order", Kind, Status, Amount, Currency, "Created At" order by filename desc) = 1;
+  partition by "Order", Kind, Status, Amount, Currency, "Created At"
+  order by pull_date desc, filename desc) = 1;
 
 -- Excel mangled "Customer ID" (6.12149E+12), so it is NOT a key. Email is.
+-- Every pull re-exports the whole customer list: keep one row per email, from the latest pull.
 create or replace table stg_shopify_customers as
 select lower(trim(Email)) as email, "Default Address Country Code" as country_code,
   "Customer ID" as customer_id_mangled, Tags as tags
-from read_csv('{data}/shopify/customers_export.csv', all_varchar=true);
+from (select *, pull_date(filename) as pull_date
+      from read_csv('{data}/*/shopify/customers_export*.csv', union_by_name=true,
+                    all_varchar=true, filename=true))
+qualify row_number() over (
+  partition by lower(trim(Email)) order by pull_date desc, filename desc) = 1;
 
 -- Recharge processed charges: several pulls overlap (two parts of 3 Nov overlap in Feb 2026,
--- and an older 15 Oct pull is left in the folder). Keep one row per charge_id: latest
--- updated_at, then latest pull. Status/refunds changed for some charges between pulls.
+-- and an older 15 Oct pull is left in the 3 Nov folder). Recharge does carry updated_at, so keep
+-- one row per charge_id by latest updated_at, then latest pull folder, then latest file.
+-- Status/refunds changed for some charges between pulls.
 create or replace table stg_recharge_charges as
 select charge_id, customer_id, address_id, external_order_id, type, status,
   processor_name, scheduled_at, processed_at, total_price::decimal(12,2) as total_price,
   coalesce(total_refunds::decimal(12,2),0) as total_refunds, lower(trim(email)) as email,
   is_gift, pull_id
 from (
-  select *, regexp_extract(filename, '(\d{4}\.\d{2}\.\d{2}-\d{2}_\d{2}_\d{2})', 1) as pull_id
-  from read_csv('{data}/rechargeapps/charges_processed-*.csv', union_by_name=true,
+  select *, regexp_extract(filename, '(\d{4}\.\d{2}\.\d{2}-\d{2}_\d{2}_\d{2})', 1) as pull_id,
+    pull_date(filename) as pull_date
+  from read_csv('{data}/*/rechargeapps/charges_processed-*.csv', union_by_name=true,
                 filename=true, all_varchar=true)
 )
-qualify row_number() over (partition by charge_id order by updated_at desc, pull_id desc) = 1;
+qualify row_number() over (
+  partition by charge_id order by updated_at desc, pull_date desc, pull_id desc) = 1;
 
 create or replace table stg_recharge_charge_errors as
 select charge_id, customer_id, error_type, number_times_tried::int as tries,
   scheduled_at, last_charge_attempt_date, total_price::decimal(12,2) as total_price,
   lower(trim(email)) as email
-from read_csv('{data}/rechargeapps/charges_error-*.csv', union_by_name=true, filename=true, all_varchar=true)
-qualify row_number() over (partition by charge_id order by filename desc) = 1;
+from (select *, pull_date(filename) as pull_date
+      from read_csv('{data}/*/rechargeapps/charges_error-*.csv', union_by_name=true,
+                    filename=true, all_varchar=true))
+qualify row_number() over (partition by charge_id order by pull_date desc, filename desc) = 1;
 
 -- Subscriptions: product titles were renamed over time; normalise to plan + box.
 create or replace table stg_recharge_subscriptions as
@@ -117,11 +159,16 @@ select subscription_id, customer_id, lower(trim(customer_email)) as email, statu
   cancellation_reason, cancellation_reason_comments,
   lower(coalesce(cancellation_reason,'')) = 'test order'
     or lower(customer_email) like '%@driftline.example' as is_test
-from read_csv('{data}/rechargeapps/subscriptions_all-*.csv', union_by_name=true, filename=true, all_varchar=true)
-qualify row_number() over (partition by subscription_id order by filename desc, updated_at desc) = 1;
+from (select *, pull_date(filename) as pull_date
+      from read_csv('{data}/*/rechargeapps/subscriptions_all-*.csv', union_by_name=true,
+                    filename=true, all_varchar=true))
+qualify row_number() over (
+  partition by subscription_id order by pull_date desc, filename desc, updated_at desc) = 1;
 
 create or replace table stg_recharge_customers as
 select customer_id, lower(trim(email)) as email, external_customer_id as shopify_customer_id,
   created_at::timestamp as created_at, first_charge_processed_at
-from read_csv('{data}/rechargeapps/customers-*.csv', union_by_name=true, filename=true, all_varchar=true)
-qualify row_number() over (partition by customer_id order by filename desc) = 1;
+from (select *, pull_date(filename) as pull_date
+      from read_csv('{data}/*/rechargeapps/customers-*.csv', union_by_name=true,
+                    filename=true, all_varchar=true))
+qualify row_number() over (partition by customer_id order by pull_date desc, filename desc) = 1;

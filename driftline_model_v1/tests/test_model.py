@@ -1,5 +1,5 @@
 """Tests run against a fresh build. `pytest -q` from the project folder."""
-import pathlib, shutil, sys
+import csv, pathlib, shutil, sys
 import duckdb, pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -96,13 +96,39 @@ def test_retention_rates_bounded(con):
 
 
 # --- next month's pull ----------------------------------------------------
+PULL = "2026-11-03"  # each pull lives in data/<pull date>/
+
+
+def _rewrite_order(src, dst, name, change):
+    """Copy an orders export from src to dst, applying change(row, col) to the rows of one order."""
+    with open(src, newline="", encoding="utf-8-sig") as fh:
+        rows = list(csv.reader(fh))
+    col = {n: i for i, n in enumerate(rows[0])}
+    hit = [r for r in rows[1:] if r[col["Name"]] == name]
+    assert hit, f"{name} not in {src.name}"
+    for r in hit:
+        change(r, col)
+    with open(dst, "w", newline="", encoding="utf-8") as fh:
+        csv.writer(fh).writerows(rows)
+
+
+def _ship_24196(row, col):
+    """#24196 is paid but unfulfilled on 3 Nov; this is how it looks once it has shipped on 10 Nov."""
+    row[col["Lineitem fulfillment status"]] = "fulfilled"
+    if row[col["Financial Status"]]:  # header row of the order
+        assert row[col["Fulfillment Status"]] == "unfulfilled"
+        row[col["Fulfillment Status"]] = "fulfilled"
+        row[col["Fulfilled at"]] = "2026-11-10 10:15:00 -0500"
+
+
 def test_rebuild_is_idempotent_with_extra_overlapping_files(tmp_path):
     """A new pull that re-sends rows already seen (overlapping file) must not change numbers."""
     data = tmp_path / "data"
     shutil.copytree(ROOT / "data", data)
-    shutil.copy(data / "shopify" / "orders_export_4.csv", data / "shopify" / "orders_export_5.csv")
-    shutil.copy(next((data / "rechargeapps").glob("charges_processed-2026.11.03-16_07*.csv")),
-                data / "rechargeapps" / "charges_processed-2026.11.03-99_99_99-copy.csv")
+    shop, rc = data / PULL / "shopify", data / PULL / "rechargeapps"
+    shutil.copy(shop / "orders_export_4.csv", shop / "orders_export_5.csv")
+    shutil.copy(next(rc.glob("charges_processed-2026.11.03-16_07*.csv")),
+                rc / "charges_processed-2026.11.03-99_99_99-copy.csv")
     build(data, tmp_path / "x.duckdb", tmp_path / "out")
     c = duckdb.connect(str(tmp_path / "x.duckdb"), read_only=True)
     assert float(one(c, "select daniel_cash_basis from mart_revenue_bridge where month='2026-09' and currency='CAD'")) \
@@ -115,7 +141,8 @@ def test_overlapping_transaction_files_do_not_double_count_cash(con, tmp_path):
     A transaction exported twice must be counted once: every month, sales and refunds."""
     data = tmp_path / "data"
     shutil.copytree(ROOT / "data", data)
-    shutil.copy(data / "shopify" / "transactions_export_1.csv", data / "shopify" / "transactions_export_2.csv")
+    shop = data / PULL / "shopify"
+    shutil.copy(shop / "transactions_export_1.csv", shop / "transactions_export_2.csv")
     build(data, tmp_path / "x.duckdb", tmp_path / "out")
     c = duckdb.connect(str(tmp_path / "x.duckdb"), read_only=True)
     assert one(c, "select count(*) from stg_shopify_transactions") == \
@@ -123,3 +150,48 @@ def test_overlapping_transaction_files_do_not_double_count_cash(con, tmp_path):
     cash = "select month, currency, sales_collected, refunds_paid from mart_revenue_reconciliation order by all"
     assert c.execute(cash).fetchall() == con.execute(cash).fetchall()
     c.close()
+
+
+def test_newer_pull_wins_for_an_order_exported_twice(con, tmp_path):
+    """Shopify reuses the names orders_export_1..4 every month, so an order re-exported in a later
+    pull must take the later pull's version, not the alphabetically first file. The 1 Dec pull
+    re-exports everything, and in it #24196 has shipped (10 Nov), so it must become November
+    revenue. Every other source is re-exported unchanged and must still count once."""
+    data = tmp_path / "data"
+    shutil.copytree(ROOT / "data", data)
+    later = data / "2026-12-01"
+    shutil.copytree(data / PULL, later)
+    _rewrite_order(data / PULL / "shopify" / "orders_export_1.csv",
+                   later / "shopify" / "orders_export_1.csv", "#24196", _ship_24196)
+
+    build(data, tmp_path / "x.duckdb", tmp_path / "out")
+    c = duckdb.connect(str(tmp_path / "x.duckdb"), read_only=True)
+    assert one(c, "select max(fulfilled_month) from fct_order_line where order_name='#24196'") == "2026-11"
+    assert one(c, "select max(pull_date) from fct_order_line where order_name='#24196'") == "2026-12-01"
+    for table in ["stg_shopify_order_lines", "stg_shopify_transactions", "stg_shopify_customers",
+                  "stg_recharge_charges", "stg_recharge_charge_errors", "stg_recharge_subscriptions",
+                  "stg_recharge_customers", "dim_customer"]:
+        assert one(c, f"select count(*) from {table}") == one(con, f"select count(*) from {table}"), table
+    assert float(one(c, "select daniel_cash_basis from mart_revenue_bridge where month='2026-09' and currency='CAD'")) \
+        == pytest.approx(27903.25, abs=0.005)
+    c.close()
+
+
+def test_differing_copies_of_an_order_inside_one_pull_stop_the_build(tmp_path):
+    """Inside one pull, overlapping files must hold identical copies of an order. If they differ
+    there is no way to tell which is right, so the build must fail and name the order."""
+    data = tmp_path / "data"
+    shutil.copytree(ROOT / "data", data)
+    shop = data / PULL / "shopify"
+    _rewrite_order(shop / "orders_export_1.csv", shop / "orders_export_5.csv", "#24196", _ship_24196)
+    with pytest.raises(duckdb.Error, match=r"differ between files of the same pull.*2026-11-03 #24196"):
+        build(data, tmp_path / "x.duckdb", tmp_path / "out")
+
+
+def test_export_outside_a_dated_folder_stops_the_build(tmp_path):
+    """Latest-pull-wins needs every file's pull date, so a file outside data/YYYY-MM-DD/ must fail."""
+    data = tmp_path / "data"
+    shutil.copytree(ROOT / "data", data)
+    shutil.copytree(data / PULL / "shopify", data / "december" / "shopify")
+    with pytest.raises(duckdb.Error, match="not in a data/YYYY-MM-DD/ folder"):
+        build(data, tmp_path / "x.duckdb", tmp_path / "out")
