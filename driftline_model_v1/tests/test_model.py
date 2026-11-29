@@ -108,3 +108,18 @@ def test_rebuild_is_idempotent_with_extra_overlapping_files(tmp_path):
     assert float(one(c, "select daniel_cash_basis from mart_revenue_bridge where month='2026-09' and currency='CAD'")) \
         == pytest.approx(27903.25, abs=0.005)
     assert one(c, "select count(*) - count(distinct (order_id, line_number)) from fct_order_line") == 0
+
+
+def test_overlapping_transaction_files_do_not_double_count_cash(con, tmp_path):
+    """Shopify splits exports into overlapping files (the orders export already arrives that way).
+    A transaction exported twice must be counted once: every month, sales and refunds."""
+    data = tmp_path / "data"
+    shutil.copytree(ROOT / "data", data)
+    shutil.copy(data / "shopify" / "transactions_export_1.csv", data / "shopify" / "transactions_export_2.csv")
+    build(data, tmp_path / "x.duckdb", tmp_path / "out")
+    c = duckdb.connect(str(tmp_path / "x.duckdb"), read_only=True)
+    assert one(c, "select count(*) from stg_shopify_transactions") == \
+        one(con, "select count(*) from stg_shopify_transactions")
+    cash = "select month, currency, sales_collected, refunds_paid from mart_revenue_reconciliation order by all"
+    assert c.execute(cash).fetchall() == con.execute(cash).fetchall()
+    c.close()

@@ -59,11 +59,17 @@ select
   h.src_file
 from kept k join hdr h on k."Name" = h.order_name;
 
+-- Shopify transactions: the export can be split into files that OVERLAP (as the orders export is).
+-- The export has no transaction id, so a transaction is identified by order + kind + status +
+-- amount + currency + timestamp (unique in the 3 Nov pull). Keep one row each, latest file first.
 create or replace table stg_shopify_transactions as
 select "Order" as order_id, "Name" as order_name, Kind as kind, Gateway as gateway,
   "Created At" as created_at_raw, left("Created At", 7) as month_local,
   Status as status, Amount::decimal(12,2) as amount, Currency as currency
-from read_csv('{data}/shopify/transactions_export_*.csv', union_by_name=true, all_varchar=true);
+from read_csv('{data}/shopify/transactions_export_*.csv', union_by_name=true, all_varchar=true,
+              filename=true)
+qualify row_number() over (
+  partition by "Order", Kind, Status, Amount, Currency, "Created At" order by filename desc) = 1;
 
 -- Excel mangled "Customer ID" (6.12149E+12), so it is NOT a key. Email is.
 create or replace table stg_shopify_customers as
