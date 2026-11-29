@@ -1,0 +1,10 @@
+# Client raw exports and anything built from them: customer names, emails, addresses.
+# Keep them to this exercise; never commit or push.
+driftline_model_v1/data/
+driftline_model_v1/output/
+*.duckdb
+*.duckdb.wal
+
+# Python / pytest
+__pycache__/
+.pytest_cache/
